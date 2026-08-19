@@ -8,7 +8,7 @@ local ADDON_NAME, TPR = ...
 -- Create Ace3 addon
 local Addon = LibStub("AceAddon-3.0"):NewAddon(ADDON_NAME, "AceEvent-3.0", "AceConsole-3.0", "AceTimer-3.0", "AceSerializer-3.0")
 TPR.Addon = Addon
-TPR.Version = "1.0.0"
+TPR.Version = "1.1.0"
 
 -- Shared namespace for modules
 TPR.ActivePlates = {} -- [nameplate] = our custom frame
@@ -70,6 +70,9 @@ function Addon:OnEnable()
     -- Apply CVars for nameplate behavior
     self:ApplyCVars()
 
+    -- 12.1: AuraContainers can't be created in combat — fill the pool now
+    self:PreallocateAuraContainers()
+
     -- Periodic cast bar validation: clear bars whose unit stopped casting without
     -- firing a CHANNEL_STOP / CAST_STOP event (dies mid-channel, leaves range, etc.)
     self:ScheduleRepeatingTimer("ValidateCastBars", 0.5)
@@ -111,21 +114,9 @@ function Addon:ApplyCVars()
     pcall(C_CVar.SetCVar, "nameplateShowEnemies", 1)
     pcall(C_CVar.SetCVar, "nameplateShowFriendlyNPCs", friendly)
 
-    -- Friendly PLAYER nameplates: CVar was renamed/split across versions.
-    -- Try all known names — pcall silently skips ones that don't exist.
-    pcall(C_CVar.SetCVar, "nameplateShowFriends", friendly)
+    -- Friendly PLAYER nameplates: "nameplateShowFriends" was removed in
+    -- 12.0.5; "nameplateShowFriendlyPlayers" is the live CVar since then.
     pcall(C_CVar.SetCVar, "nameplateShowFriendlyPlayers", friendly)
-
-    -- WoW 12.0: C_NamePlateManager may have replaced CVars for friendly players.
-    if C_NamePlateManager then
-        if C_NamePlateManager.SetShowFriendlyPlayerNameplates then
-            pcall(C_NamePlateManager.SetShowFriendlyPlayerNameplates, friendly == 1)
-        end
-        -- Some 12.0 builds expose a unified friendly toggle
-        if C_NamePlateManager.SetShowFriendlyNameplates then
-            pcall(C_NamePlateManager.SetShowFriendlyNameplates, friendly == 1)
-        end
-    end
 end
 
 ----------------------------------------------------------------------
@@ -153,6 +144,13 @@ function Addon:OnNamePlateCreated(_, plate)
 end
 
 function Addon:OnNamePlateUnitAdded(_, unitId, _isRetry)
+    -- Retry paths (UNIT_FACTION fallback) can feed any unit token here, but
+    -- only nameplate tokens can resolve to a plate — and since 12.1,
+    -- GetNamePlateForUnit hard-errors on boss<n> tokens instead of
+    -- returning nil. A unit that has a plate also fires unit events with
+    -- its nameplateN token, so filtering loses nothing.
+    if not unitId or not string.find(string.lower(unitId), "^nameplate%d") then return end
+
     local plate = GetNamePlateForUnit(unitId)
     if not plate then
         -- Plate frame may not be registered on the same tick (faction change, spawn after interaction).
@@ -202,6 +200,7 @@ function Addon:OnNamePlateUnitRemoved(_, unitId)
         if customFrame then
             -- Clear cast state before hiding — frame may be recycled for another unit
             self:StopCastForFrame(customFrame)
+            self:ResetAuraUnit(customFrame)
             customFrame:Hide()
             customFrame.unitId = nil
         end
@@ -328,20 +327,26 @@ function Addon:ConfigureFrame(frame, unitId)
     if wantClassColor then
         local _, class = UnitClass(unitId)
         if class then
-            -- For enemy players in BGs (12.0), the class token is a secret value.
-            -- RAID_CLASS_COLORS[secretToken] returns nil (can't index with a secret).
-            -- GetClassColor() is a C function that accepts secret tokens directly.
-            local r, g, b
-            local directColor = RAID_CLASS_COLORS[class]
-            if directColor then
-                r, g, b = directColor.r, directColor.g, directColor.b
-            elseif GetClassColor then
-                local ok, cm = pcall(GetClassColor, class)
-                if ok and cm then r, g, b = cm.r, cm.g, cm.b end
-            end
-            if r then
-                frame.healthbar:SetStatusBarColor(r, g, b, 1)
-                classColorApplied = true
+            -- 12.1: UnitClass returns a secret token for identity-hidden
+            -- players (arena/BG), and indexing a table with a secret key
+            -- now raises an error (12.0 returned nil). Route secret tokens
+            -- through C_ClassColor.GetClassColor, which is C-level and
+            -- accepts secrets; its ColorMixin fields (possibly secret) go
+            -- straight to the widget, which accepts them.
+            if issecretvalue and issecretvalue(class) then
+                if C_ClassColor and C_ClassColor.GetClassColor then
+                    local ok, cm = pcall(C_ClassColor.GetClassColor, class)
+                    if ok and cm then
+                        classColorApplied = pcall(frame.healthbar.SetStatusBarColor,
+                            frame.healthbar, cm.r, cm.g, cm.b, 1)
+                    end
+                end
+            else
+                local directColor = RAID_CLASS_COLORS[class]
+                if directColor then
+                    frame.healthbar:SetStatusBarColor(directColor.r, directColor.g, directColor.b, 1)
+                    classColorApplied = true
+                end
             end
         end
     end
@@ -593,6 +598,10 @@ function Addon:OnCombatEnd()
             self:UpdateThreat(frame, frame.unitId)
         end
     end
+
+    -- 12.1 auras: refill container pool, attach deferred containers,
+    -- apply config changes that were blocked during combat
+    self:OnAuraCombatEnd()
 end
 
 ----------------------------------------------------------------------
@@ -625,6 +634,7 @@ end
 function Addon:ReleaseCustomFrame(plate)
     local frame = TPR.ActivePlates[plate]
     if frame then
+        self:ResetAuraUnit(frame)
         frame:Hide()
         frame.unitId = nil
     end
